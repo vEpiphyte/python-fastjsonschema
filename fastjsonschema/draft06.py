@@ -38,9 +38,13 @@ class CodeGeneratorDraft06(CodeGeneratorDraft04):
     def _generate_func_code_block(self, definition):
         if isinstance(definition, bool):
             return self.generate_boolean_schema()
-        elif '$ref' in definition:
-            # needed because ref overrides any sibling keywords
-            return self.generate_ref()
+        if '$ref' in definition:
+            if self._ref_overrides_siblings:
+                # Pre-2019-09: $ref suppresses sibling keywords.
+                return self.generate_ref()
+            # 2019-09+: $ref is validated alongside siblings.
+            self.generate_ref()
+            return 1 + self.run_generate_functions(definition)
         return self.run_generate_functions(definition)
 
     def generate_boolean_schema(self):
@@ -152,32 +156,54 @@ class CodeGeneratorDraft06(CodeGeneratorDraft04):
             }
 
         Valid array is any with at least one number.
+
+        Drafts 2019-09 and later add ``minContains`` / ``maxContains`` to bound
+        the match count; this implementation counts every match (no early
+        break) so those keywords can assert against the final tally.
         """
         self.create_variable_is_list()
         with self.l('if {variable}_is_list:'):
             contains_definition = self._definition['contains']
+            has_min = 'minContains' in self._definition
+            min_contains = self._definition.get('minContains', 1)
+            # ``generate_min_contains`` owns the lower-bound check when the
+            # keyword is explicitly present; otherwise we emit the default
+            # ``at least one match`` here.
+            emit_default_lower = not has_min
 
             if contains_definition is False:
-                self.exc('{name} is always invalid', rule='contains')
+                self.l('{variable}_contains_count = 0')
+                # No item validates against ``false``. If a lower bound > 0 is
+                # required, fail unconditionally.
+                if emit_default_lower or min_contains > 0:
+                    self.exc('{name} is always invalid', rule='contains')
             elif contains_definition is True:
-                with self.l('if not {variable}:'):
-                    self.exc('{name} must not be empty', rule='contains')
+                # Every item validates against ``true``.
+                self.create_variable_with_length()
+                self.l('{variable}_contains_count = {variable}_len')
+                if self._track_annotations:
+                    self.l('{variable}__evaluated_indices.update(range({variable}_len))')
+                if emit_default_lower:
+                    with self.l('if not {variable}:'):
+                        self.exc('{name} must not be empty', rule='contains')
             else:
-                self.l('{variable}_contains = False')
-                with self.l('for {variable}_key in {variable}:'):
-                    with self.l('try:'):
+                self.l('{variable}_contains_count = 0')
+                with self.l('for {variable}_idx, {variable}_key in enumerate({variable}):'):
+                    with self.l('try:', optimize=False):
                         self.generate_func_code_block(
                             contains_definition,
                             '{}_key'.format(self._variable),
                             self._variable_name,
                             clear_variables=True,
                         )
-                        self.l('{variable}_contains = True')
-                        self.l('break')
+                        self.l('{variable}_contains_count += 1')
+                        if self._track_annotations:
+                            self.l('{variable}__evaluated_indices.add({variable}_idx)')
                     self.l('except JsonSchemaValueException: pass')
 
-                with self.l('if not {variable}_contains:'):
-                    self.exc('{name} must contain one of contains definition', rule='contains')
+                if emit_default_lower:
+                    with self.l('if not {variable}_contains_count:'):
+                        self.exc('{name} must contain one of contains definition', rule='contains')
 
     def generate_const(self):
         """

@@ -1,10 +1,11 @@
 from collections import OrderedDict
 from decimal import Decimal
+import contextlib
 import re
 
 from .exceptions import JsonSchemaValueException, JsonSchemaValuesException, JsonSchemaDefinitionException
 from .indent import indent
-from .ref_resolver import RefResolver
+from .ref_resolver import RefResolver, get_id, normalize
 
 
 def enforce_list(variable):
@@ -28,6 +29,22 @@ class CodeGenerator:
     """
 
     INDENT = 4  # spaces
+
+    # Up through draft-07, a ``$ref`` in a schema object suppresses any
+    # sibling keywords. Drafts 2019-09+ removed that rule: siblings are
+    # validated alongside the referenced schema. Per-draft subclasses set
+    # this to ``False`` to get the newer semantics.
+    _ref_overrides_siblings = True
+
+    # Set of keywords that, when present anywhere in a schema, require
+    # annotation tracking (used to power ``unevaluatedProperties`` /
+    # ``unevaluatedItems``). Subclasses extend this.
+    _annotation_consumers = frozenset()
+
+    # Keywords that trigger dynamic-scope tracking through the generated
+    # functions (drafts 2019-09 ``$recursiveRef`` / ``$recursiveAnchor`` and
+    # 2020-12 ``$dynamicRef`` / ``$dynamicAnchor``). Subclasses extend this.
+    _dyn_ref_consumers = frozenset()
 
     def __init__(self, definition, resolver=None, detailed_exceptions=True, fast_fail=True):
         self._code = []
@@ -69,6 +86,56 @@ class CodeGenerator:
 
         self._json_keywords_to_function = OrderedDict()
 
+        # Decide whether to emit annotation-tracking code based on a pre-pass
+        # over the root schema. When nothing in the schema needs
+        # ``unevaluated*`` annotations, the generator stays on the fast path.
+        self._track_annotations = self._uses_annotation_consumers(definition)
+        # Variable names whose ``__evaluated_keys`` / ``__evaluated_indices``
+        # sets have already been initialized in the current function. Reset
+        # at every ``generate_validation_function``.
+        self._annotation_vars_seen = set()
+        # Monotonic counter used to give nested applicator scopes unique
+        # ``__saved_keys_N`` / ``__saved_idxs_N`` variable names.
+        self._annotation_scope_counter = 0
+        # Dynamic-ref tracking: enabled when the schema contains any of
+        # ``$recursiveRef`` / ``$recursiveAnchor`` / ``$dynamicRef`` /
+        # ``$dynamicAnchor``. When False, no dyn-scope plumbing is emitted.
+        self._track_dyn_refs = (
+            bool(self._dyn_ref_consumers)
+            and self._scan_for_keys(definition, self._dyn_ref_consumers, set())
+        )
+        # Map of resource URI -> generated validator name. Built up during
+        # ``generate_validation_function``; used by dynamic-ref dispatch.
+        self._uri_to_validator = {}
+        # Resource URI of the function currently being generated. Set by
+        # ``generate_validation_function``.
+        self._current_resource_uri = ''
+
+    def _uses_annotation_consumers(self, definition):
+        if not self._annotation_consumers:
+            return False
+        return self._scan_for_keys(definition, self._annotation_consumers, set())
+
+    def _scan_for_keys(self, node, keys, seen):
+        node_id = id(node)
+        if node_id in seen:
+            return False
+        if isinstance(node, dict):
+            seen.add(node_id)
+            for k, v in node.items():
+                if k in keys:
+                    return True
+                if isinstance(v, (dict, list)):
+                    if self._scan_for_keys(v, keys, seen):
+                        return True
+        elif isinstance(node, list):
+            seen.add(node_id)
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    if self._scan_for_keys(item, keys, seen):
+                        return True
+        return False
+
     @property
     def func_code(self):
         """
@@ -87,13 +154,18 @@ class CodeGenerator:
         """
         self._generate_func_code()
 
-        return dict(
+        state = dict(
             **self._extra_imports_objects,
             REGEX_PATTERNS=self._compile_regexps,
             re=re,
             JsonSchemaValueException=JsonSchemaValueException,
             JsonSchemaValuesException=JsonSchemaValuesException,
         )
+        if self._track_dyn_refs:
+            state['_DYN_RECURSIVE'] = self._resolver.recursive_anchors
+            state['_DYN_ANCHORS'] = self._resolver.dynamic_anchors
+            state['_DYN_VALIDATORS'] = self._uri_to_validator
+        return state
 
     @property
     def global_state_code(self):
@@ -103,20 +175,21 @@ class CodeGenerator:
         """
         self._generate_func_code()
 
-        if not self._compile_regexps:
-            return '\n'.join(self._extra_imports_lines + [
-                'from fastjsonschema import JsonSchemaValueException, JsonSchemaValuesException',
-                '',
-                '',
-            ])
-        return '\n'.join(self._extra_imports_lines + [
-            'import re',
-            'from fastjsonschema import JsonSchemaValueException, JsonSchemaValuesException',
-            '',
-            '',
-            'REGEX_PATTERNS = ' + serialize_regexes(self._compile_regexps),
-            '',
-        ])
+        lines = list(self._extra_imports_lines)
+        if self._compile_regexps:
+            lines.append('import re')
+        lines.append('from fastjsonschema import JsonSchemaValueException, JsonSchemaValuesException')
+        lines.append('')
+        lines.append('')
+        if self._compile_regexps:
+            lines.append('REGEX_PATTERNS = ' + serialize_regexes(self._compile_regexps))
+            lines.append('')
+        if self._track_dyn_refs:
+            lines.append('_DYN_RECURSIVE = ' + repr(set(self._resolver.recursive_anchors)))
+            lines.append('_DYN_ANCHORS = ' + repr(self._resolver.dynamic_anchors))
+            lines.append('_DYN_VALIDATORS = ' + repr(self._uri_to_validator))
+            lines.append('')
+        return '\n'.join(lines)
 
 
     def _generate_func_code(self):
@@ -142,15 +215,71 @@ class CodeGenerator:
         Generate validation function for given uri with given name
         """
         self._validation_functions_done.add(uri)
+        self._uri_to_validator[uri] = name
         self.l('')
         with self._resolver.resolving(uri) as definition:
-            with self.l('def {}(data, custom_formats={{}}, name_prefix=None):', name):
-                if not self._fast_fail:
-                    self.l('errors = []')
-                self.generate_func_code_block(definition, 'data', 'data', clear_variables=True)
-                if not self._fast_fail:
-                    self.l('if errors: raise JsonSchemaValuesException(errors)')
-                self.l('return data')
+            signature = 'def {}(data, custom_formats={{}}, name_prefix=None'
+            if self._track_annotations:
+                signature += ', _ev_keys=None, _ev_idxs=None'
+                # Fresh per-function record of which evaluated-set variables
+                # have already been initialized in this function. Survives
+                # clear_variables (which only resets ``self._variables``).
+                self._annotation_vars_seen = set()
+                # Reset the scope counter so every function gets a clean
+                # ``__saved_keys_N`` numbering.
+                self._annotation_scope_counter = 0
+            if self._track_dyn_refs:
+                signature += ', _dyn_scope=()'
+            signature += '):'
+            # When the resolved definition has its own ``$id``, descend into
+            # that resource scope so dynamic-ref dispatch and $anchor lookups
+            # use the canonical URI rather than the path that the caller's
+            # ``$ref`` happened to use.
+            inner_id = get_id(definition) if isinstance(definition, dict) else ''
+            ctx = self._resolver.in_scope(inner_id) if inner_id else contextlib.nullcontext()
+            with ctx:
+                resource_uri = normalize(self._resolver.resolution_scope) if self._track_dyn_refs else uri
+                # Remember this function's resource URI for dyn-ref dispatch.
+                self._current_resource_uri = resource_uri
+                with self.l(signature, name):
+                    if not self._fast_fail:
+                        self.l('errors = []')
+                    if self._track_annotations:
+                        self.l('data__evaluated_keys = set()')
+                        self.l('data__evaluated_indices = set()')
+                        self._annotation_vars_seen.add('data')
+                    if self._track_dyn_refs:
+                        # Every entered resource joins the dynamic scope.
+                        self.l('_dyn_scope = _dyn_scope + ({!r},)', resource_uri)
+                    self.generate_func_code_block(definition, 'data', 'data', clear_variables=True)
+                    if not self._fast_fail:
+                        self.l('if errors: raise JsonSchemaValuesException(errors)')
+                    if self._track_annotations:
+                        self.l('if _ev_keys is not None: _ev_keys.update(data__evaluated_keys)')
+                        self.l('if _ev_idxs is not None: _ev_idxs.update(data__evaluated_indices)')
+                    self.l('return data')
+
+    def ensure_annotation_sets(self):
+        """
+        Emit ``{variable}__evaluated_keys`` / ``{variable}__evaluated_indices``
+        once for the current variable, if annotation tracking is on. Safe to
+        call from any keyword handler.
+        """
+        if not self._track_annotations:
+            return
+        if self._variable in self._annotation_vars_seen:
+            return
+        self._annotation_vars_seen.add(self._variable)
+        self.l('{variable}__evaluated_keys = set()')
+        self.l('{variable}__evaluated_indices = set()')
+
+    def next_scope_id(self):
+        """
+        Return a monotonic, function-unique id for naming scope-isolation
+        save variables in applicator handlers.
+        """
+        self._annotation_scope_counter += 1
+        return self._annotation_scope_counter
 
     def generate_func_code_block(self, definition, variable, variable_name, clear_variables=False):
         """
@@ -159,12 +288,49 @@ class CodeGenerator:
         Returns the number of validation rules generated as code.
         """
         backup = self._definition, self._variable, self._variable_name
+        prev_variable = self._variable
         self._definition, self._variable, self._variable_name = definition, variable, variable_name
         if clear_variables:
             backup_variables = self._variables
             self._variables = set()
 
-        count = self._generate_func_code_block(definition)
+        if self._track_annotations and prev_variable is not None and prev_variable != variable:
+            # Descending into a different data variable (property / item /
+            # additionalProperties / etc.). Re-initialize the sub-scope's
+            # evaluated sets so a sibling scope operating on the same data
+            # variable (e.g. an ``anyOf`` branch that also descends into the
+            # same property) cannot see this scope's annotations.
+            self._annotation_vars_seen.add(variable)
+            self.l('{variable}__evaluated_keys = set()')
+            self.l('{variable}__evaluated_indices = set()')
+        else:
+            # When tracking annotations, make sure the per-variable evaluated
+            # sets exist before any applicator tries to .add() to them.
+            self.ensure_annotation_sets()
+
+        # If this subschema declares its own ``$id``, descend into that
+        # resource scope so a nested ``$recursiveRef`` / ``$dynamicRef`` (or
+        # plain ``$ref``) resolves relative to the right base URI.
+        inline_id = (
+            get_id(definition) if isinstance(definition, dict) else ''
+        )
+        if inline_id:
+            inline_ctx = self._resolver.in_scope(inline_id)
+        else:
+            inline_ctx = contextlib.nullcontext()
+        with inline_ctx:
+            # Inline ``$id``-bearing subschemas also count as an entered
+            # resource at runtime, so push the canonical URI onto
+            # ``_dyn_scope`` for the duration of this body.
+            push_dyn = bool(inline_id) and self._track_dyn_refs
+            if push_dyn:
+                resource_uri = normalize(self._resolver.resolution_scope)
+                dyn_save = 'dyn_save_{}'.format(self.next_scope_id())
+                self.l('{} = _dyn_scope', dyn_save)
+                self.l('_dyn_scope = _dyn_scope + ({!r},)', resource_uri)
+            count = self._generate_func_code_block(definition)
+            if push_dyn:
+                self.l('_dyn_scope = {}', dyn_save)
 
         self._definition, self._variable, self._variable_name = backup
         if clear_variables:
@@ -176,8 +342,12 @@ class CodeGenerator:
         if not isinstance(definition, dict):
             raise JsonSchemaDefinitionException("definition must be an object")
         if '$ref' in definition:
-            # needed because ref overrides any sibling keywords
-            return self.generate_ref()
+            if self._ref_overrides_siblings:
+                # Pre-2019-09: $ref suppresses sibling keywords.
+                return self.generate_ref()
+            # 2019-09+: $ref is validated alongside siblings.
+            self.generate_ref()
+            return 1 + self.run_generate_functions(definition)
         return self.run_generate_functions(definition)
 
     def run_generate_functions(self, definition):
@@ -214,7 +384,18 @@ class CodeGenerator:
             name_arg = '(name_prefix or "data") + "{}"'.format(path)
             if '{' in name_arg:
                 name_arg = name_arg + '.format(**locals())'
-            self.l('{}({variable}, custom_formats, {name_arg})', name, name_arg=name_arg)
+            extras = ''
+            if self._track_annotations:
+                extras += (
+                    ', _ev_keys={variable}__evaluated_keys'
+                    ', _ev_idxs={variable}__evaluated_indices'
+                )
+            if self._track_dyn_refs:
+                extras += ', _dyn_scope=_dyn_scope'
+            self.l(
+                '{}({variable}, custom_formats, {name_arg}' + extras + ')',
+                name, name_arg=name_arg,
+            )
 
 
     # pylint: disable=invalid-name

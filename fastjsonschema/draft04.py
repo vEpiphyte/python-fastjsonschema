@@ -20,6 +20,12 @@ DOLLAR_FINDER = re.compile(r"(?<!\\)\$")  # Finds any un-escaped $ (including in
 
 # pylint: disable=too-many-instance-attributes,too-many-public-methods
 class CodeGeneratorDraft04(CodeGenerator):
+    # Drafts 04/06/07 assert ``format`` by default; users can disable via
+    # ``use_formats=False``. Drafts 2019-09+ override this to ``False`` per
+    # spec (format is annotation-only unless the format-assertion vocabulary
+    # is requested).
+    _default_assert_formats = True
+
     # pylint: disable=line-too-long
     # I was thinking about using ipaddress module instead of regexps for example, but it's big
     # difference in performance. With a module I got this difference: over 100 ms with a module
@@ -171,7 +177,31 @@ class CodeGeneratorDraft04(CodeGenerator):
         Valid values for this definition are 5, 6, 7, ... but not 4 or 'abc' for example.
         """
         for definition_item in self._definition['allOf']:
-            self.generate_func_code_block(definition_item, self._variable, self._variable_name, clear_variables=True)
+            if self._track_annotations:
+                # Each item validates in its own scope; merge its evaluations
+                # back into ours only on success. On failure the whole
+                # ``allOf`` fails, but we still restore so any catching
+                # ancestor (e.g. ``anyOf``) sees consistent state.
+                scope = self.next_scope_id()
+                self.l('{variable}__saved_keys{n} = {variable}__evaluated_keys', n=scope)
+                self.l('{variable}__saved_idxs{n} = {variable}__evaluated_indices', n=scope)
+                self.l('{variable}__evaluated_keys = set()')
+                self.l('{variable}__evaluated_indices = set()')
+                with self.l('try:', optimize=False):
+                    code_len = len(self._code)
+                    self.generate_func_code_block(
+                        definition_item, self._variable, self._variable_name, clear_variables=True,
+                    )
+                    if len(self._code) == code_len:
+                        self.l('pass')
+                with self.l('except JsonSchemaValueException:'):
+                    self.l('{variable}__evaluated_keys = {variable}__saved_keys{n}', n=scope)
+                    self.l('{variable}__evaluated_indices = {variable}__saved_idxs{n}', n=scope)
+                    self.l('raise')
+                self.l('{variable}__evaluated_keys = {variable}__saved_keys{n} | {variable}__evaluated_keys', n=scope)
+                self.l('{variable}__evaluated_indices = {variable}__saved_idxs{n} | {variable}__evaluated_indices', n=scope)
+            else:
+                self.generate_func_code_block(definition_item, self._variable, self._variable_name, clear_variables=True)
 
     def generate_any_of(self):
         """
@@ -193,12 +223,39 @@ class CodeGeneratorDraft04(CodeGenerator):
         count = self._any_or_one_of_count
         self.l('{variable}_any_of_count{count} = 0', count=count)
         for definition_item in self._definition['anyOf']:
-            # When we know it's passing (at least once), we do not need to do another expensive try-except.
-            with self.l('if not {variable}_any_of_count{count}:', count=count, optimize=False):
+            if self._track_annotations:
+                # Run every branch; merge annotations only from successful
+                # ones into the outer scope. Branches that fail leave the
+                # outer evaluated-set unchanged.
+                scope = self.next_scope_id()
+                self.l('{variable}__saved_keys{n} = {variable}__evaluated_keys', n=scope)
+                self.l('{variable}__saved_idxs{n} = {variable}__evaluated_indices', n=scope)
+                self.l('{variable}__evaluated_keys = set()')
+                self.l('{variable}__evaluated_indices = set()')
                 with self.l('try:', optimize=False):
-                    self.generate_func_code_block(definition_item, self._variable, self._variable_name, clear_variables=True)
+                    code_len = len(self._code)
+                    self.generate_func_code_block(
+                        definition_item, self._variable, self._variable_name, clear_variables=True,
+                    )
+                    if len(self._code) == code_len:
+                        self.l('pass')
+                with self.l('except JsonSchemaValueException:'):
+                    self.l('{variable}__evaluated_keys = {variable}__saved_keys{n}', n=scope)
+                    self.l('{variable}__evaluated_indices = {variable}__saved_idxs{n}', n=scope)
+                with self.l('else:'):
+                    self.l('{variable}__evaluated_keys = {variable}__saved_keys{n} | {variable}__evaluated_keys', n=scope)
+                    self.l('{variable}__evaluated_indices = {variable}__saved_idxs{n} | {variable}__evaluated_indices', n=scope)
                     self.l('{variable}_any_of_count{count} += 1', count=count)
-                self.l('except JsonSchemaValueException: pass')
+            else:
+                # When we know it's passing (at least once), we do not need to
+                # do another expensive try-except.
+                with self.l('if not {variable}_any_of_count{count}:', count=count, optimize=False):
+                    with self.l('try:', optimize=False):
+                        self.generate_func_code_block(
+                            definition_item, self._variable, self._variable_name, clear_variables=True,
+                        )
+                        self.l('{variable}_any_of_count{count} += 1', count=count)
+                    self.l('except JsonSchemaValueException: pass')
 
         with self.l('if not {variable}_any_of_count{count}:', count=count, optimize=False):
             self.exc('{name} cannot be validated by any definition', rule='anyOf')
@@ -223,12 +280,36 @@ class CodeGeneratorDraft04(CodeGenerator):
         count = self._any_or_one_of_count
         self.l('{variable}_one_of_count{count} = 0', count=count)
         for definition_item in self._definition['oneOf']:
-            # When we know it's failing (one of means exactly once), we do not need to do another expensive try-except.
-            with self.l('if {variable}_one_of_count{count} < 2:', count=count, optimize=False):
+            if self._track_annotations:
+                scope = self.next_scope_id()
+                self.l('{variable}__saved_keys{n} = {variable}__evaluated_keys', n=scope)
+                self.l('{variable}__saved_idxs{n} = {variable}__evaluated_indices', n=scope)
+                self.l('{variable}__evaluated_keys = set()')
+                self.l('{variable}__evaluated_indices = set()')
                 with self.l('try:', optimize=False):
-                    self.generate_func_code_block(definition_item, self._variable, self._variable_name, clear_variables=True)
+                    code_len = len(self._code)
+                    self.generate_func_code_block(
+                        definition_item, self._variable, self._variable_name, clear_variables=True,
+                    )
+                    if len(self._code) == code_len:
+                        self.l('pass')
+                with self.l('except JsonSchemaValueException:'):
+                    self.l('{variable}__evaluated_keys = {variable}__saved_keys{n}', n=scope)
+                    self.l('{variable}__evaluated_indices = {variable}__saved_idxs{n}', n=scope)
+                with self.l('else:'):
+                    self.l('{variable}__evaluated_keys = {variable}__saved_keys{n} | {variable}__evaluated_keys', n=scope)
+                    self.l('{variable}__evaluated_indices = {variable}__saved_idxs{n} | {variable}__evaluated_indices', n=scope)
                     self.l('{variable}_one_of_count{count} += 1', count=count)
-                self.l('except JsonSchemaValueException: pass')
+            else:
+                # When we know it's failing (one of means exactly once), we do
+                # not need to do another expensive try-except.
+                with self.l('if {variable}_one_of_count{count} < 2:', count=count, optimize=False):
+                    with self.l('try:', optimize=False):
+                        self.generate_func_code_block(
+                            definition_item, self._variable, self._variable_name, clear_variables=True,
+                        )
+                        self.l('{variable}_one_of_count{count} += 1', count=count)
+                    self.l('except JsonSchemaValueException: pass')
 
         with self.l('if {variable}_one_of_count{count} != 1:', count=count):
             dynamic = '" (" + str({variable}_one_of_count{}) + " matches found)"'
@@ -255,11 +336,33 @@ class CodeGeneratorDraft04(CodeGenerator):
         elif not not_definition:
             self.exc('{name} must NOT match a disallowed definition', rule='not')
         else:
-            with self.l('try:', optimize=False):
-                self.generate_func_code_block(not_definition, self._variable, self._variable_name)
-            self.l('except JsonSchemaValueException: pass')
-            with self.l('else:'):
-                self.exc('{name} must NOT match a disallowed definition', rule='not')
+            if self._track_annotations:
+                # Per spec, ``not`` produces no annotations whether it
+                # succeeds or fails. Run the body in an isolated scope and
+                # unconditionally discard its evaluations.
+                scope = self.next_scope_id()
+                self.l('{variable}__saved_keys{n} = {variable}__evaluated_keys', n=scope)
+                self.l('{variable}__saved_idxs{n} = {variable}__evaluated_indices', n=scope)
+                self.l('{variable}__evaluated_keys = set()')
+                self.l('{variable}__evaluated_indices = set()')
+                with self.l('try:', optimize=False):
+                    code_len = len(self._code)
+                    self.generate_func_code_block(not_definition, self._variable, self._variable_name)
+                    if len(self._code) == code_len:
+                        self.l('pass')
+                with self.l('except JsonSchemaValueException:'):
+                    self.l('{variable}__evaluated_keys = {variable}__saved_keys{n}', n=scope)
+                    self.l('{variable}__evaluated_indices = {variable}__saved_idxs{n}', n=scope)
+                with self.l('else:'):
+                    self.l('{variable}__evaluated_keys = {variable}__saved_keys{n}', n=scope)
+                    self.l('{variable}__evaluated_indices = {variable}__saved_idxs{n}', n=scope)
+                    self.exc('{name} must NOT match a disallowed definition', rule='not')
+            else:
+                with self.l('try:', optimize=False):
+                    self.generate_func_code_block(not_definition, self._variable, self._variable_name)
+                self.l('except JsonSchemaValueException: pass')
+                with self.l('else:'):
+                    self.exc('{name} must NOT match a disallowed definition', rule='not')
 
     def generate_min_length(self):
         with self.l('if isinstance({variable}, str):'):
@@ -438,6 +541,11 @@ class CodeGeneratorDraft04(CodeGenerator):
         """
         items_definition = self._definition['items']
         if items_definition is True:
+            if self._track_annotations:
+                self.create_variable_is_list()
+                with self.l('if {variable}_is_list:'):
+                    self.create_variable_with_length()
+                    self.l('{variable}__evaluated_indices.update(range({variable}_len))')
             return
 
         self.create_variable_is_list()
@@ -449,6 +557,8 @@ class CodeGeneratorDraft04(CodeGenerator):
             elif isinstance(items_definition, list):
                 for idx, item_definition in enumerate(items_definition):
                     with self.l('if {variable}_len > {}:', idx):
+                        if self._track_annotations:
+                            self.l('{variable}__evaluated_indices.add({})', idx)
                         self.l('{variable}__{0} = {variable}[{0}]', idx)
                         self.generate_func_code_block(
                             item_definition,
@@ -464,6 +574,8 @@ class CodeGeneratorDraft04(CodeGenerator):
                             self.exc('{name} must contain only specified items', rule='items')
                     else:
                         with self.l('for {variable}_x, {variable}_item in enumerate({variable}[{0}:], {0}):', len(items_definition)):
+                            if self._track_annotations:
+                                self.l('{variable}__evaluated_indices.add({variable}_x)')
                             count = self.generate_func_code_block(
                                 self._definition['additionalItems'],
                                 '{}_item'.format(self._variable),
@@ -474,6 +586,8 @@ class CodeGeneratorDraft04(CodeGenerator):
             else:
                 if items_definition:
                     with self.l('for {variable}_x, {variable}_item in enumerate({variable}):'):
+                        if self._track_annotations:
+                            self.l('{variable}__evaluated_indices.add({variable}_x)')
                         count = self.generate_func_code_block(
                             items_definition,
                             '{}_item'.format(self._variable),
@@ -481,6 +595,9 @@ class CodeGeneratorDraft04(CodeGenerator):
                         )
                         if not count:
                             self.l('pass')
+                elif self._track_annotations:
+                    # ``items: {}`` (empty schema = always true) still annotates every index.
+                    self.l('{variable}__evaluated_indices.update(range({variable}_len))')
 
     def generate_min_properties(self):
         self.create_variable_is_dict()
@@ -545,6 +662,8 @@ class CodeGeneratorDraft04(CodeGenerator):
                     raise JsonSchemaDefinitionException('{}[{}] must be object'.format(self._variable, key_name))
                 with self.l('if "{}" in {variable}_keys:', self.e(key)):
                     self.l('{variable}_keys.remove("{}")', self.e(key))
+                    if self._track_annotations:
+                        self.l('{variable}__evaluated_keys.add("{}")', self.e(key))
                     self.l('{variable}__{0} = {variable}["{1}"]', key_name, self.e(key))
                     self.generate_func_code_block(
                         prop_definition,
@@ -582,6 +701,8 @@ class CodeGeneratorDraft04(CodeGenerator):
                     with self.l('if REGEX_PATTERNS[{}].search({variable}_key):', repr(pattern)):
                         with self.l('if {variable}_key in {variable}_keys:'):
                             self.l('{variable}_keys.remove({variable}_key)')
+                        if self._track_annotations:
+                            self.l('{variable}__evaluated_keys.add({variable}_key)')
                         self.generate_func_code_block(
                             definition,
                             '{}_val'.format(self._variable),
@@ -610,11 +731,17 @@ class CodeGeneratorDraft04(CodeGenerator):
             self.create_variable_keys()
             add_prop_definition = self._definition["additionalProperties"]
             if add_prop_definition is True or add_prop_definition == {}:
+                if self._track_annotations:
+                    # All extra properties trivially validate; mark them
+                    # evaluated so ``unevaluatedProperties`` sees them.
+                    self.l('{variable}__evaluated_keys.update({variable}_keys)')
                 return
             if add_prop_definition:
                 properties_keys = list(self._definition.get("properties", {}).keys())
                 with self.l('for {variable}_key in {variable}_keys:'):
                     with self.l('if {variable}_key not in {}:', properties_keys):
+                        if self._track_annotations:
+                            self.l('{variable}__evaluated_keys.add({variable}_key)')
                         self.l('{variable}_value = {variable}.get({variable}_key)')
                         self.generate_func_code_block(
                             add_prop_definition,

@@ -116,7 +116,11 @@ def template_test(schema_version, schema, data, is_valid):
     if isinstance(schema, dict):
         schema.setdefault('$schema', schema_version)
 
-    validate = compile(schema, handlers=SCHEMA_HANDLERS)
+    # The official test suite assumes ``format`` is asserted (it carries
+    # ``valid: false`` cases for malformed formats). For 2019-09/2020-12 the
+    # library defaults to annotation-only per spec; opt into assertion here
+    # so the suite exercises format-regex code paths.
+    validate = compile(schema, handlers=SCHEMA_HANDLERS, use_formats=True)
     try:
         result = validate(data)
         print('Validate result:', result)

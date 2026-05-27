@@ -56,6 +56,43 @@ class CodeGeneratorDraft07(CodeGeneratorDraft06):
 
         Valid values are any between -10 and 0 or any multiplication of two.
         """
+        if self._track_annotations:
+            # Spec: when ``if`` matches, ``if``'s + ``then``'s annotations
+            # are kept; when ``if`` fails, only ``else``'s annotations are
+            # kept. Run each branch in an isolated scope and merge into the
+            # outer set only along the success path.
+            scope = self.next_scope_id()
+            self.l('{variable}__saved_keys{n} = {variable}__evaluated_keys', n=scope)
+            self.l('{variable}__saved_idxs{n} = {variable}__evaluated_indices', n=scope)
+            self.l('{variable}__evaluated_keys = set()')
+            self.l('{variable}__evaluated_indices = set()')
+            with self.l('try:', optimize=False):
+                code_len = len(self._code)
+                self.generate_func_code_block(
+                    self._definition['if'], self._variable, self._variable_name, clear_variables=True,
+                )
+                if len(self._code) == code_len:
+                    self.l('pass')
+            with self.l('except JsonSchemaValueException:'):
+                # ``if`` failed: drop its evaluations.
+                self.l('{variable}__evaluated_keys = set()')
+                self.l('{variable}__evaluated_indices = set()')
+                if 'else' in self._definition:
+                    self.generate_func_code_block(
+                        self._definition['else'], self._variable, self._variable_name, clear_variables=True,
+                    )
+            if 'then' in self._definition:
+                with self.l('else:'):
+                    self.generate_func_code_block(
+                        self._definition['then'], self._variable, self._variable_name, clear_variables=True,
+                    )
+            # Merge the surviving branch's evaluations back into outer.
+            # If the construct failed mid-way, an exception is propagating
+            # and any caller catching it is responsible for restoring state.
+            self.l('{variable}__evaluated_keys = {variable}__saved_keys{n} | {variable}__evaluated_keys', n=scope)
+            self.l('{variable}__evaluated_indices = {variable}__saved_idxs{n} | {variable}__evaluated_indices', n=scope)
+            return
+
         with self.l('try:', optimize=False):
             code_len = len(self._code)
             self.generate_func_code_block(

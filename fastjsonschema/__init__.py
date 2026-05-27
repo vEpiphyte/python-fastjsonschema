@@ -18,8 +18,8 @@ About
 *****
 
 ``fastjsonschema`` implements validation of JSON documents by JSON schema.
-The library implements JSON schema drafts 04, 06, and 07. The main purpose is
-to have a really fast implementation. See some numbers:
+The library implements JSON schema drafts 04, 06, 07, 2019-09 and 2020-12.
+The main purpose is to have a really fast implementation. See some numbers:
 
  * Probably the most popular, ``jsonschema``, can take up to 5 seconds for valid
    inputs and 1.2 seconds for invalid inputs.
@@ -59,9 +59,10 @@ script:
     validictory                    valid      ==>  0.2730411
     validictory                    invalid    ==>  0.0183669
 
-This library follows and implements `JSON schema draft-04, draft-06, and draft-07
-<http://json-schema.org>`_. Sometimes it's not perfectly clear, so I recommend also
-check out this `understanding JSON schema <https://spacetelescope.github.io/understanding-json-schema>`_.
+This library follows and implements `JSON schema draft-04, draft-06, draft-07,
+draft 2019-09 and draft 2020-12 <http://json-schema.org>`_. Sometimes it's not
+perfectly clear, so I recommend also check out this `understanding JSON schema
+<https://spacetelescope.github.io/understanding-json-schema>`_.
 
 Note that there are some differences compared to JSON schema standard:
 
@@ -111,6 +112,7 @@ from .draft04 import CodeGeneratorDraft04
 from .draft06 import CodeGeneratorDraft06
 from .draft07 import CodeGeneratorDraft07
 from .draft2019 import CodeGeneratorDraft2019
+from .draft202012 import CodeGeneratorDraft202012
 from .exceptions import (
     JsonSchemaException,
     JsonSchemaValueException,
@@ -138,7 +140,7 @@ def validate(
     handlers: dict = {},
     formats: dict = {},
     use_default: bool = True,
-    use_formats: bool = True,
+    use_formats=None,
     detailed_exceptions: bool = True,
     fast_fail: bool = True,
 ):
@@ -171,7 +173,7 @@ def compile(
     handlers: dict = {},
     formats: dict = {},
     use_default: bool = True,
-    use_formats: bool = True,
+    use_formats=None,
     detailed_exceptions: bool = True,
     fast_fail: bool = True,
 ):
@@ -201,9 +203,11 @@ def compile(
         data = validate({})
         assert data == {'a': 42}
 
-    Supported implementations are draft-04, draft-06 and draft-07. Which version
-    should be used is determined by `$draft` in your ``definition``. When not
-    specified, the latest implementation is used (draft-07).
+    Supported implementations are draft-04, draft-06, draft-07, draft 2019-09
+    and draft 2020-12. Which version is used is determined by ``$schema`` in
+    your ``definition``. When not specified, draft-07 is used so existing
+    schemas keep their pre-2.22 behavior; opt into the newer drafts by
+    declaring ``$schema`` explicitly.
 
     .. code-block:: python
 
@@ -296,7 +300,7 @@ def compile_to_code(
     handlers: dict = {},
     formats: dict = {},
     use_default: bool = True,
-    use_formats: bool = True,
+    use_formats=None,
     detailed_exceptions: bool = True,
     fast_fail: bool = True,
 ):
@@ -346,12 +350,15 @@ def _factory(
     handlers: dict,
     formats: dict = {},
     use_default: bool = True,
-    use_formats: bool = True,
+    use_formats=None,
     detailed_exceptions: bool = True,
     fast_fail: bool = True,
 ):
     resolver = RefResolver.from_schema(definition, handlers=handlers, store={})
-    code_generator = _get_code_generator_class(definition)(
+    generator_cls = _get_code_generator_class(definition)
+    if use_formats is None:
+        use_formats = generator_cls._default_assert_formats
+    code_generator = generator_cls(
         definition,
         resolver=resolver,
         formats=formats,
@@ -373,6 +380,11 @@ def _get_code_generator_class(schema: dict | bool):
             return CodeGeneratorDraft06
         if 'draft-07' in schema_version:
             return CodeGeneratorDraft07
-        if 'draft/2019' in schema_version or 'draft-2019' in schema_version:
+        if 'draft/2019-09' in schema_version or 'draft-2019-09' in schema_version:
             return CodeGeneratorDraft2019
-    return CodeGeneratorDraft2019
+        if 'draft/2020-12' in schema_version or 'draft-2020-12' in schema_version:
+            return CodeGeneratorDraft202012
+    # No $schema: stay on draft-07 for back-compat. Users opt into 2019-09 / 2020-12
+    # semantics (sibling-$ref, annotation-only format, prefixItems split, etc.) by
+    # declaring $schema explicitly.
+    return CodeGeneratorDraft07

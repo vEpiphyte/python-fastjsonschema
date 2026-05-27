@@ -19,6 +19,16 @@ from .exceptions import JsonSchemaDefinitionException
 
 MAX_SCHEMA_WALK_DEPTH = min(500, sys.getrecursionlimit() // 2)
 
+# Keywords whose value is an array of schemas; walk() recurses into them.
+_SCHEMA_ARRAY_KEYWORDS = frozenset((
+    'allOf', 'anyOf', 'oneOf', 'items', 'prefixItems',
+))
+# Keywords whose value is JSON data, not a schema. Skip to avoid accidentally
+# registering anchors / ids that occur in data examples.
+_DATA_KEYWORDS = frozenset((
+    'enum', 'const', 'default', 'examples',
+))
+
 
 def get_id(schema):
     """
@@ -97,6 +107,11 @@ class RefResolver:
         self.cache = cache
         self.handlers = handlers
         self._walked_uris = set()
+        # Resources whose root declares ``$recursiveAnchor: true``. Keys are
+        # normalized resource URIs. Populated during ``walk()``.
+        self.recursive_anchors = set()
+        # ``$dynamicAnchor`` registry: resource URI -> {anchor_name: schema_uri}.
+        self.dynamic_anchors = {}
         self.walk(schema)
         self._walked_uris.add(normalize(base_uri) if base_uri else '')
 
@@ -188,17 +203,63 @@ class RefResolver:
             )
 
         if isinstance(node, bool):
-            pass
-        elif '$ref' in node and isinstance(node['$ref'], str):
-            ref = node['$ref']
-            node['$ref'] = urlparse.urljoin(self.resolution_scope, ref)
-        elif ('$id' in node or 'id' in node) and isinstance(get_id(node), str):
+            return
+
+        # Rewrite a sibling ``$ref`` to absolute form (pre-draft-2019 schemas
+        # have no other siblings worth walking, but 2019-09+ does, so we still
+        # fall through to the scope/recurse handling below).
+        if '$ref' in node and isinstance(node['$ref'], str):
+            node['$ref'] = urlparse.urljoin(self.resolution_scope, node['$ref'])
+
+        if ('$id' in node or 'id' in node) and isinstance(get_id(node), str):
             with self.in_scope(get_id(node)):
                 self.store[normalize(self.resolution_scope)] = node
-                for _, item in node.items():
+                self._register_anchor(node)
+                self._register_dynamic(node)
+                for key, item in node.items():
+                    if key in _DATA_KEYWORDS:
+                        continue
                     if isinstance(item, dict):
                         self.walk(item, depth + 1)
+                    elif isinstance(item, list) and key in _SCHEMA_ARRAY_KEYWORDS:
+                        for child in item:
+                            if isinstance(child, dict):
+                                self.walk(child, depth + 1)
         else:
-            for _, item in node.items():
+            self._register_anchor(node)
+            self._register_dynamic(node)
+            for key, item in node.items():
+                if key in _DATA_KEYWORDS:
+                    continue
                 if isinstance(item, dict):
                     self.walk(item, depth + 1)
+                elif isinstance(item, list) and key in _SCHEMA_ARRAY_KEYWORDS:
+                    for child in item:
+                        if isinstance(child, dict):
+                            self.walk(child, depth + 1)
+
+    def _register_anchor(self, node):
+        """
+        Register a draft 2019-09+ ``$anchor`` against the current resolution
+        scope so plain-name ``$ref``s can find it.
+        """
+        anchor = node.get('$anchor')
+        if isinstance(anchor, str) and anchor:
+            anchor_uri = normalize(urlparse.urljoin(self.resolution_scope, '#' + anchor))
+            self.store.setdefault(anchor_uri, node)
+
+    def _register_dynamic(self, node):
+        """
+        Register draft 2019-09 ``$recursiveAnchor`` and 2020-12
+        ``$dynamicAnchor`` so dynamic-ref dispatch can find them at runtime.
+        """
+        resource = normalize(self.resolution_scope)
+        if node.get('$recursiveAnchor') is True:
+            self.recursive_anchors.add(resource)
+        dyn = node.get('$dynamicAnchor')
+        if isinstance(dyn, str) and dyn:
+            anchor_uri = normalize(urlparse.urljoin(self.resolution_scope, '#' + dyn))
+            # Also store the anchor as a plain-name fragment so static $ref
+            # to that anchor resolves; the dynamic lookup uses the name alone.
+            self.store.setdefault(anchor_uri, node)
+            self.dynamic_anchors.setdefault(resource, {})[dyn] = anchor_uri
